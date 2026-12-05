@@ -1,4 +1,6 @@
-tools/
+/tools/esptool-venv/
+/tools/xtensa-esp-elf/
+__pycache__/
 build/
 *.o
 *.elf

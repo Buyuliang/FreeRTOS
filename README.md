@@ -1,257 +1,180 @@
-# freertos-esp32s3-test — ESP32-S3 裸机 FreeRTOS(无 ESP-IDF)
+# ESP32-S3 最小 FreeRTOS
 
-在 **ESP32-S3(Xtensa LX7)** 上,不使用 ESP-IDF、从零手写一层 **Xtensa 移植层**
-(向量表 + 上下文切换 + 定时器 tick + 软件中断 yield),把**上游 FreeRTOS 内核**跑起来。
-演示程序创建两个任务,由内核抢占式调度,`vTaskDelay` 由定时器中断驱动。
-**支持烧写 flash 后断电重启自动运行。**
+ESP32-S3 ROM 从 Flash 地址 `0x0` 加载镜像。工程内的 C 和汇编代码负责 BSS 初始化、中断向量、Xtensa call0 任务切换、CCOMPARE0 系统节拍和 UART0 输出。FreeRTOS 在单核上运行，两个应用任务和空闲任务的栈使用静态内存。
 
-工程自包含:交叉编译器和 esptool 由 `make setup` 下载到 `./tools`(已 gitignore),
-仓库里只提交内核源码和我们自己的代码;构建用 **Makefile**,所有路径相对,无硬编码。
+## 目录
 
----
+| 路径 | 用途 |
+| --- | --- |
+| `freertos/` | 当前构建需要的 FreeRTOS V11.1.0+ 源码、头文件和 MIT 许可证 |
+| `port/esp32s3/` | 启动汇编、板级初始化、链接脚本和 FreeRTOS 移植层 |
+| `app/` | FreeRTOS 任务入口、Wi-Fi 扫描、STA 和 AP |
+| `drivers/` | UART0 驱动，`drivers/wifi/` 存放 ESP32-S3 PHY/MAC 驱动及寄存器配置 |
+| `net/wifi/` | Beacon 解析、WPA2 握手和 CCMP 加解密 |
+| `net/ipv4/` | STA 和 AP 的 DHCP、ARP 与 ICMP 处理 |
+| `tools/` | 串口配网脚本、本机独立 Xtensa 工具链和 esptool |
+| `build/` | 构建时生成的 ELF、链接映射、固件镜像及中间文件 |
 
-## 一、目录结构
+## 构建与烧录
 
-```
-freertos-esp32s3-test/
-├── src/                我们的代码
-│   ├── start.S         复位入口:设栈、清 .bss、跳 main(上电后我们的第一行代码)
-│   ├── portasm.S       向量表 + 上下文保存/恢复 + 启动首个任务(移植层的核心汇编)
-│   ├── port.c          栈初始化、启动调度器、tick/yield 分发、临界区、CCOMPARE 定时器
-│   ├── portmacro.h     移植层类型与中断控制宏(call0 ABI)
-│   ├── portctx.h       上下文帧的字段偏移(C 与汇编共享)
-│   ├── FreeRTOSConfig.h 内核裁剪配置
-│   ├── libc_min.c      freestanding 环境的 memset/memcpy 等
-│   ├── main.c          演示:两个任务 + 通过 USB-Serial-JTAG 寄存器打印
-│   └── bare.ld         链接脚本(RAM 镜像的内存布局)
-├── freertos/           上游 FreeRTOS-Kernel 源码(tasks.c/list.c/queue.c/heap_4.c 会被编译进来)
-├── Makefile            构建/烧录/运行/清理(make、make flash、make run、make clean)
-├── monitor.py          串口监视(make run 调用)
-├── setup.sh            下载工具链 + esptool 到 ./tools(由 make setup 调用)
-├── tools/              (make setup 生成,gitignore)交叉编译器 + esptool
-└── build/              (make 生成,gitignore)中间产物与 app.elf / app.bin
+从工程根目录运行。工具链默认位于 `tools/xtensa-esp-elf/bin`，esptool 位于 `tools/esptool-venv/bin/esptool`。已有工具安装在其他位置时，可以用 `TC` 和 `ESPTOOL` 指定路径。
+
+```sh
+make -j6
+make flash PORT=/dev/cu.usbmodem5B140512201
+picocom --baud 115200 --flow n /dev/cu.usbmodem5B140512201
 ```
 
----
+固件是 `build/app.bin`，目标板使用 40 MHz 晶振、16 MB Flash 和 DIO 模式。`make V=1` 显示编译命令。清理指定模式时，给 `make clean` 传入与构建时相同的参数，例如 `make WIFI_STA=1 clean`。烧录前关闭占用目标串口的监视器。
 
-## 二、环境依赖
+串口使用 ROM 初始化的 `115200 8N1`。复位后会看到 FreeRTOS 版本、CPU 时钟和 A、B 两个任务的计数。A 每 500 ms 输出一行，B 每 800 ms 输出一行。
 
-- Linux x86_64;命令:`make`、`wget`、`curl`、`tar`、`python3`;一根 USB 线连板子。
-- 板子:ESP32-S3(带原生 USB-Serial-JTAG,本仓库以 N16R8 为例)。
-- 串口:插上后 `ls /dev/ttyACM*`,USB VID 为 `303a` 的那个就是 ESP32-S3(本文示例为 `/dev/ttyACM1`)。
+## Wi-Fi 被动扫描
 
----
+`WIFI_RX=1` 构建 `build/wifi-rx/app.bin`。固件使用工程自带的 FreeRTOS 运行扫描任务。A、B 周期任务在该构建中关闭。上电后，扫描任务启动基带 PLL，切换 APB 时钟，然后初始化接收链路和 MAC DMA 环。固件依次调谐 2.4 GHz 信道 1–13。每个成功调谐的信道监听 1 秒，射频 PLL 校准重试失败时跳过该信道。
 
-## 三、快速开始
-
-```bash
-git clone -b freertos-esp32s3-test https://github.com/Buyuliang/FreeRTOS.git
-cd FreeRTOS
-make setup                 # 一次性:下载工具链 + esptool 到 ./tools
-make                       # 编译 → build/app.bin(DIO 镜像)
-
-# 开发迭代:加载进 RAM 运行 + 监视(快、掉电即失)
-make run
-
-# 持久化:烧进 flash,断电重启后自动运行
-make flash
-
-# 换串口 / 详细编译 / 清理
-make run PORT=/dev/ttyACM0
-make V=1                    # 显示每个文件完整编译命令 + gcc 内部 + 链接命令
-make clean
+```sh
+make -j6 WIFI_RX=1
+make WIFI_RX=1 flash PORT=/dev/cu.usbmodem5B140512201
 ```
 
-正常输出:
+ESP32-S3 的 MAC 校验并剥离 FCS，驱动根据 DMA 状态、接收元数据和帧长度提取 MPDU。每轮每个 BSSID 打印一次，包含 SSID、Beacon 通告的信道、RSN 认证类型和硬件 RSSI 原始读数。接收增益配置依据这块 ESP32-S3 v0.2 测试板的测量生成，RSSI 仍需校准。
 
-```
-===== ESP32-S3 FreeRTOS (bare-metal, no IDF) =====
-custom Xtensa call0 port: vectors + ctx switch + CCOMPARE tick
-starting scheduler with 2 tasks...
+真机复测收到 67 个有效 Beacon，识别 5 个 BSSID。目标 `Focalcrest-IoT` 的 BSSID 为 `b2:f8:ff:90:82:f2`，信道为 4，认证类型为 RSN-PSK。该轮扫描跳过了射频 PLL 校准超时的信道 7。
 
-       [B] tick 0
-  [A] tick 0
-  [A] tick 1
-       [B] tick 1
-  ...
-```
+寄存器调试参考 [ESP32-S3 ROM 寄存器访问](https://github.com/espressif/esp-rom-elfs/releases/tag/20241011)、[esp32sim 的 MAC 实测](https://github.com/mikroverk/esp32sim/blob/main/docs/wifi-plan.md#what-was-reverse-engineered)、[ESP-SDR 的 S3 采样代码](https://github.com/ESPARGOS/esp-sdr/blob/main/main/targets/esp32s3/receiver.c)。
 
-A 任务周期 500ms、B 任务 800ms,交替次数约 8:5,证明抢占式调度 + tick 唤醒正常工作。
+## WPA2-PSK 连接
 
----
+`WIFI_STA=1` 使用同一份 FreeRTOS 和独立 Xtensa GCC 构建 `build/wifi-sta/app.bin`。这个构建固定使用 2.4 GHz 信道 4，默认连接 `Focalcrest-IoT` 的 `b2:f8:ff:90:82:f2`。使用 ESP32-S3 的原生 USB Serial/JTAG 端口。
 
-## 四、编译是怎么串起来的(Makefile 详解)
-
-> 提示:`make V=1`(或 `make V=1 <目标>`)会回显**每个文件的完整编译命令**、
-> gcc 内部各步(cc1 编译 / as 汇编),以及**链接命令**(collect2 / ld、-L 路径、链接脚本)。
->
-> **编译哪些文件是显式的**:由 Makefile 里的 `SRC_OURS` / `SRC_KERNEL` 两个清单决定,
-> 只编清单里的文件(放进 src/ 的无关文件不会被编入固件)。新增源文件时在清单加一行即可,
-> `-MMD` 依赖跟踪会让改到的文件(含头文件)增量重编。
-
-### 4.1 工具从哪来(make setup → setup.sh)
-`make setup` 调 `setup.sh`,把两样东西下载到相对目录 `./tools`:
-1. **独立** Xtensa 工具链(**不是** ESP-IDF):`xtensa-esp-elf-...-x86_64-linux-gnu.tar.xz`
-   → 解压到 `./tools/xtensa-esp-elf/`,得到 `xtensa-esp32s3-elf-gcc`(S3 核配置已内建)。
-2. 用 `uv` 建本地虚拟环境 `./tools/esptool-venv` 并装入 `esptool`。
-
-### 4.2 编译单元(SRC_OURS / SRC_KERNEL)
-
-| 源文件 | 说明 |
-|---|---|
-| `src/start.S` | 复位入口汇编 |
-| `src/portasm.S` | 向量表 + 上下文切换 |
-| `src/port.c` | 移植层 C 部分 |
-| `src/libc_min.c` | memset/memcpy 等 |
-| `src/main.c` | 应用 + 打印 |
-| `freertos/tasks.c` `list.c` `queue.c` | 内核核心 |
-| `freertos/portable/MemMang/heap_4.c` | 动态内存(pvPortMalloc) |
-
-关键编译选项(Makefile 的 `CFLAGS`):
-- `-mabi=call0` —— call0 ABI(无寄存器窗口,详见第七节)。
-- `-mtext-section-literals` —— 字面量池内联进 .text,便于 l32r 取值。
-- `-ffreestanding -fno-builtin -nostdlib -nostartfiles` —— 无操作系统/无标准库/无默认启动文件。
-- `-MMD -MP` —— 生成头文件依赖,支持增量编译。
-- `-Isrc -Ifreertos/include` —— 头文件搜索路径。
-
-### 4.3 链接(src/bare.ld)
-把所有 `.o` 按 `bare.ld` 的内存布局链接成 `build/app.elf`,入口 `ENTRY(_start)`。布局见第五节。
-
-### 4.4 生成镜像
-`esptool elf2image --flash-mode dio --flash-freq 40m --flash-size 16MB` 把 `app.elf` 转成
-`app.bin`(魔数 `0xE9`,记录各段加载地址=ELF 的 VMA、入口、校验和/SHA256)。
-**flash 模式必须 DIO**:否则 ROM 从 flash 启动切 QIO 读段失败,报 `ets_loader.c 78` 无限重启。
-
-### 4.5 两种运行方式
-- `make run`:`esptool --no-stub load-ram` 通过 ROM 下载协议把段写进 SRAM 再跳 `_start`,
-  然后 `monitor.py` 读串口。**RAM 运行、掉电即失**,适合开发;`--no-stub` 必须。
-- `make flash`:`esptool write-flash 0x0` 写进 flash。之后**上电/复位由 ROM 从 flash
-  读进 SRAM 自动运行**(持久化)。
-
----
-
-## 五、内存布局(src/bare.ld)
-
-ESP32-S3 内部 SRAM 512KB,同一块物理内存在两条总线上有两个地址窗口:
-**IRAM(取指)地址 = DRAM(数据)地址 + 0x6F0000**。本工程的划分:
-
-```
-IRAM 窗口(放代码+向量表)         DRAM 窗口(放数据/堆/栈)
-0x40378000 ┌───────────────┐      0x3FC88000 ┌────────────────┐
-           │ .text (_start │  别名 │ (被上面代码占用的物理别名)│
-           │  首,call0 码) │◄────►│                          │
-           │ .vectors      │      │                          │
-           │  (1KB 对齐,    │      0x3FCA8000 ├────────────────┤
-           │   = VECBASE)  │      │ .rodata/.data/.bss       │
-0x40398000 └───────────────┘      │ (含 64KB FreeRTOS 堆)    │
- (长 0x20000)                     │ ...                      │
-                                  │ 启动/中断栈 = _stack_top │
-                       0x3FCD0000 └────────────────┘ (长 0x28000)
+```sh
+make -j6 WIFI_STA=1
+make WIFI_STA=1 flash PORT=/dev/cu.usbmodem21201
+tools/esptool-venv/bin/python tools/wifi_join.py /dev/cu.usbmodem21201
 ```
 
-- 代码段(IRAM,0x40378000 起)与数据段(DRAM,0x3FCA8000 起)**物理不重叠**:
-  代码在 IRAM 的物理别名是 0x3FC88000~0x3FCA8000,数据从 0x3FCA8000 起,正好错开。
-- `.vectors` 在 IRAM 内 1KB 对齐,其地址即写入 `VECBASE` 的向量基址。
-- 栈从 DRAM 顶向下增长;任务栈由 FreeRTOS 从堆里分配。
+输入密码后，脚本在电脑端派生 WPA2 主密钥，并通过串口将密钥和本次握手的随机数传入 RAM。固件完成 Probe、Open System 认证、关联和 WPA2 四次握手，然后使用 CCMP 加密收发数据。
 
----
+串口出现 `WIFI_STA_DHCP_BOUND` 时，站点已取得 IPv4 地址。随后会用 ARP 解析默认网关，并发送 ICMP Echo。收到回复时打印 `WIFI_STA_GATEWAY_PING`。此构建包含用于配网验证的 DHCP、ARP 和 ICMP 功能。
 
-## 六、从上电到任务运行:完整启动链路
+## WPA2-PSK 热点
 
-> 说明:真正“上电第一条指令”跑的是**芯片掩膜 ROM**(Espressif 固化,不是我们的代码)。
-> 我们能控制的第一行代码是 `_start`。下面从上电讲起,逐阶段说明。
+`WIFI_AP=1` 使用工程内的 FreeRTOS、Wi-Fi 驱动和独立 Xtensa GCC 构建 `build/wifi-ap/app.bin`。热点名称为 `ESP32-Xtensa-AP`，默认使用 2.4 GHz 信道 1。需要指定其他信道时，在构建和烧录命令中同时传入 `WIFI_AP_CHANNEL`。例如，`WIFI_AP_CHANNEL=4` 生成 `build/wifi-ap-ch4/app.bin`。
 
-### 阶段 0 — 上电,ROM 接管(不是我们的代码)
-- 复位后 CPU 从 ROM 的复位向量开始执行(`VECBASE` 复位值 `0x40000000` 区域)。
-- ROM bootloader 读 eFuse、判断 boot 模式(由 strapping/GPIO0 决定)。
-- 两条路:**flash 启动**(正常上电)或**下载模式**(开发时 esptool 触发)。
+```sh
+make -j6 WIFI_AP=1
+make WIFI_AP=1 flash PORT=/dev/cu.usbmodem21201
+tools/esptool-venv/bin/python tools/wifi_ap.py /dev/cu.usbmodem21201
+```
 
-### 阶段 1 — 把我们的镜像搬进 SRAM
-- **flash 启动(持久化,`make flash` 烧过之后)**:ROM 读 flash `0x0` 的镜像头,按头里的
-  DIO 模式把各段读进它们的加载地址(代码→IRAM 0x40378000,数据→DRAM 0x3FCA8000),
-  然后跳 `e_entry`(=`_start`)。这正是上电自启的路径。
-- **下载模式(开发,`make run`)**:`esptool --no-stub load-ram` 用 ROM 下载协议的
-  `mem_write` 把各段写进 SRAM,再 `mem_finish` 跳 `_start`。掉电即失。
-- 两条路殊途同归:段都在 SRAM 里,CPU 从 `_start` 开始。
+脚本提示输入 8–63 字符的 WPA2 密码，复位板子后通过原生 USB Serial/JTAG 将派生密钥和随机数传入 RAM。复位后需再次运行脚本。看到 `WIFI_AP_READY` 后，用刚设置的密码连接热点。
 
-### 阶段 2 — `_start`:我们的第一行代码(src/start.S,call0)
-执行地址在 IRAM(0x40378000 处):
-1. `movi a1, _stack_top` —— 设置栈指针(a1 即 Xtensa 的 SP),指向 DRAM 顶部。
-2. 清零 `.bss` 段(从 `_bss_start` 到 `_bss_end`)—— 全局变量、FreeRTOS 堆数组等归零。
-3. `call0 main` —— 用 call0 约定调用 C 的 `main()`。
+使用外置 USB 转 UART0 的板子时，在 AP 或站点的构建和烧录命令中加 `WIFI_UART0=1`，并把同一个串口路径传给配置脚本。UART0 热点固件生成在 `build/wifi-ap-uart0/app.bin`。
 
-### 阶段 3 — `main()`:硬件与内核准备(src/main.c)
-1. `wdt_disable()` —— 关闭会复位我们的三个看门狗(TIMG0 WDT、RTC 主 WDT、RTC 超级 WDT),
-   直接写对应寄存器(带写保护 key)。**否则几秒后必被复位。**
-2. 通过 **USB-Serial-JTAG 寄存器**(基址 0x60038000)直接打印 banner ——
-   不调 ROM 函数(ROM 是 windowed ABI,和我们的 call0 不兼容),而是轮询 `EP1_CONF` 的
-   FIFO 空闲位后写 `EP1`,再置 `WR_DONE` 冲刷。输出可直接从 `/dev/ttyACM1` 读到。
-3. `xTaskCreate(vTaskA, ...)`、`xTaskCreate(vTaskB, ...)` —— 创建两个任务:
-   - 内核调用我们的 `pxPortInitialiseStack()` 在任务栈顶“伪造”一份初始上下文:
-     PC=任务函数、a2=参数、a0=任务退出处理、PS=0x10(见阶段 5)。
-4. `vTaskStartScheduler()` —— 交给内核:内核再建一个 Idle 任务,然后调用移植层的
-   `xPortStartScheduler()`。
+热点支持一个客户端。AP 每 50 TU 发送一次 Beacon，根据 MAC 发送结果重试单播帧，并通过 TIM 通告休眠客户端的待发帧。DHCP 分配 `192.168.4.2/24`，网关为 `192.168.4.1`。串口记录认证、关联、WPA2 握手、DHCP 应答及发送重试。客户端可以 Ping `192.168.4.1` 验证本地链路。此模式提供本地网络，公网转发尚未实现。
 
-### 阶段 4 — `xPortStartScheduler()`:武装中断、点火(src/port.c)
-1. `wsr.vecbase _vecbase` —— 把中断/异常**向量基址**指向我们自己的向量表
-   (在此之前向量还指向 ROM,ROM 的处理程序会 panic/复位)。
-2. `xt_ccompare0(ccount + TICK_INC)` —— 设定内部定时器:当 `CCOUNT` 计到 `CCOMPARE0`
-   时触发**定时器中断 #6**(level-1)。`TICK_INC = configCPU_CLOCK_HZ/configTICK_RATE_HZ`。
-3. `INTENABLE = (1<<6)|(1<<7)` —— 使能定时器中断 #6 和软件中断 #7。
-4. `vPortStartFirstTask()` —— 跳去启动第一个任务(不返回)。
+在信道 1 上，macOS 的三轮冷启动复测均在首次定向扫描找到热点，并完成 WPA2 连接和 DHCP。每轮发送 50 个 Ping，其中 10 个在空闲 6 秒后发送。共收到 150 个回复，最大往返时延约 173 毫秒。
 
-### 阶段 5 — `vPortStartFirstTask()`:让第一个任务开跑(src/portasm.S)
-1. `rsil a2, 3` —— 先屏蔽中断(设置 `PS.INTLEVEL=3`),避免恢复过程中被打断。
-2. `sp = pxCurrentTCB->pxTopOfStack` —— 取内核选中的第一个任务的栈顶(那里是阶段 3
-   伪造的上下文)。
-3. 依次恢复:`SAR`、`EPC1←保存的PC`、`PS←保存的PS(0x10,即 EXCM=1)`、`a0..a15`。
-4. `rfe`(从异常返回)—— 硬件把 `PS.EXCM` 清零、`PC←EPC1`,于是**跳进任务函数开始执行**,
-   此时 `PS.INTLEVEL=0`、中断打开。第一个任务正式运行,开始打印。
+## STA 与 AP 共存
 
-### 阶段 6 — 运行时:tick 中断驱动的抢占式切换(核心循环)
-每当 `CCOUNT` 追上 `CCOMPARE0`:
-1. 触发**定时器中断 #6**(level-1)。因任务运行在 `PS.UM=0`(内核态),硬件跳到
-   **Kernel 异常向量 `VECBASE+0x300`**,并置 `PS.EXCM=1`、`EXCCAUSE=4`(Level1Interrupt),
-   返回地址存入 `EPC1`。
-2. 向量里:`wsr.excsave1 a0`(先救出 a0)→ `j _xt_exc`。
-3. `_xt_exc`(portasm.S)**保存完整上下文**到当前任务栈:a0..a15、SAR、EPC1(即PC)、PS,
-   并把栈顶写回 `pxCurrentTCB->pxTopOfStack`。
-4. 校验 `EXCCAUSE==4` 后 `call0 vPortIntDispatch`(port.c):
-   - 读 `INTERRUPT & INTENABLE`;命中 bit6(定时器):
-     重装 `CCOMPARE0`(写它即清中断)→ `xTaskIncrementTick()`;
-     若返回“需要切换”,调 `vTaskSwitchContext()`——**内核据此更新 `pxCurrentTCB` 指向下一个任务**。
-   - 命中 bit7(软件中断/yield):清中断后 `vTaskSwitchContext()`。
-5. 回到 `_xt_exc`:重新读 `pxCurrentTCB->pxTopOfStack`(可能已是**新任务**的栈),
-   恢复其上下文,`rfe` 返回——**CPU 切到新任务继续执行**。
-   这样两个任务就被 tick 周期性地抢占轮换;`vTaskDelay` 到期也是在 `xTaskIncrementTick`
-   里被唤醒的。
+`WIFI_AP_STA=1` 在同一套射频和 DMA 上运行两个 MAC 接口。双模式默认使用信道 4。构建时用 `WIFI_AP_CHANNEL` 指定上游 BSSID 所在的信道，热点与上游在同一信道上工作。
 
-### 阶段 7 — 任务主动让出(yield)
-任务调用 `portYIELD()` 时执行 `wsr.intset (1<<7)` 触发**软件中断 #7**(level-1),
-走的是和阶段 6 完全相同的向量与 `_xt_exc` 路径,只是分发时命中 bit7 → 直接 `vTaskSwitchContext()`。
-这让“主动让出”和“定时抢占”共用同一套上下文切换代码。
+```sh
+make -j6 WIFI_AP_STA=1 WIFI_AP_CHANNEL=4
+make WIFI_AP_STA=1 WIFI_AP_CHANNEL=4 flash PORT=/dev/cu.usbmodem21201
+tools/esptool-venv/bin/python tools/wifi_ap.py /dev/cu.usbmodem21201 --sta-ssid Focalcrest-IoT --sta-bssid b2:f8:ff:90:82:f2
+```
 
----
+脚本分别提示输入热点和上游的密码。热点继续给本地客户端分配 `192.168.4.2/24`，STA 则从上游获取地址。两侧各自收发 IPv4 流量，转发、桥接和 NAT 尚未实现。使用双模式时，上游子网应与热点子网区分开。
 
-## 七、关键设计说明
+`WIFI_RATE_TEST=1` 生成独立的测试镜像。STA 拿到上游地址且能 Ping 通网关后，通过串口发送 `L`、`M` 或 `R` 开始 8 秒的 ICMP 测试，300 字节有效负载的发送间隔分别为 30、12 或 6 毫秒。`WIFI_STA_RATE_DONE` 记录计划发送数 `scheduled`、实际提交数 `sent` 和唯一回复数 `received`。比较并发性能时，同时看 `received / sent` 和 `received / scheduled`，后者把错过的发送时隙和发送队列满造成的损失纳入统计。AP 方向可从已连接的客户端向 `192.168.4.1` 发同等大小的 ICMP 请求，统计收到的回复和往返时延。
 
-- **call0 ABI**:Xtensa 默认 windowed ABI 需要窗口溢出/下溢异常处理程序;裸机若不装这些向量,
-  深层调用必崩。call0 无寄存器窗口,启动和上下文切换都简单可控——代价是不能直接调 ROM 的
-  windowed 函数(所以打印用寄存器直写)。
-- **tick 用 CPU 内部定时器 CCOMPARE0**:不占用任何 SoC 外设,机制与芯片型号无关,最省事。
-- **tick 与 yield 都是 level-1 中断**,统一经 Kernel 异常向量(EXCCAUSE=4)分发,一套切换代码。
-- **持久化不需要单独的二级 bootloader**:我们的 app 镜像本身就是 ROM 从 flash 0x0 直接
-  装进 SRAM 运行的那一个,已扮演“最小二级 bootloader”的角色。只有当 app 超出内部 SRAM、
-  或需要 flash XIP / OTA / 分区表时,才需要再写一个独立的二级 bootloader。
-- **为什么不用上游 `Xtensa_ESP32` port**:它与 ESP-IDF 深度耦合(依赖 `sdkconfig.h`、
-  `esp_intr_alloc`、`soc/*`、spinlock 等),无法裸机使用。本移植层只依赖工具链 + 内核源码。
+初版用同一块板在信道 4 测得以下 ICMP 回显有效速率。每个唯一回复计入一次 300 字节有效载荷，单位为 kbit/s。
 
----
+| 目标发包间隔 | 独立 AP | 独立 STA | 同时传输时的 AP | 同时传输时的 STA |
+| --- | ---: | ---: | ---: | ---: |
+| 30 ms | 62.7 | 58.2 | 51.0 | 29.1 |
+| 12 ms | 66.3 | 106.8 | 48.0 | 19.8 |
+| 6 ms | 72.9 | 115.8 | 6.3 | 20.4 |
 
-## 八、已知限制 / 后续
+30 毫秒档中，双模式只给 AP 发流量时为 62.1 kbit/s。两条链路同时传输时，有效速率下降。6 毫秒档的 AP 往返时延第 95 百分位约为 7.75 秒。
 
-- **tick 精度**:`configCPU_CLOCK_HZ` 目前按 40MHz 估算,若 ROM 实际主频不同,tick 的绝对
-  周期会有偏差(但任务间的调度比例正确)。需要精确定时可先测/设主频。
-- 目前是**纯 RAM 镜像**(≤ 内部 SRAM);更大的程序需要启用 flash cache/XIP,并配套一个
-  真正的二级 bootloader 来做 flash 映射。
-- 后续可加:队列/信号量/任务通信 demo、更多异常处理与错误打印、双核 SMP。
+AP Beacon 和关联回复通告 802.11b/g 速率。客户端支持 6 Mbit/s 时，AP 的长单播加密帧可以用 OFDM 发送。AP 单模式使用 8 个待发位置，OFDM 首次等待约 3 ms。双模式使用 32 个 RX DMA 描述符和 24 个 AP 待发位置。软件先写入发送描述符，再启用硬件队列。长单播加密帧异步等待，单次等待约 7.1 ms。连续四次首发确认后，AP 可以使用客户端通告的 12 Mbit/s，完成未确认或发生 MAC 错误时回到 6 Mbit/s。OFDM 发送完成但未确认时，重试由硬件退避调度，省去额外的 1 ms 软件等待。重试沿用原序列和 CCMP 包编号，继续重试受 18 ms 队列时限约束。到期的 Beacon 优先使用空闲硬件队列，最多等待约 2.5 ms。
+
+STA 保留四个待发位置，按加密包编号的顺序逐帧提交和重试。长单播加密帧可以在独立的 MAC 硬件队列中等待，期间系统继续读取接收 DMA，AP 可以向自己的硬件队列提交帧。STA 在对端通告支持且连续确认四次首发后尝试 12 Mbit/s。首发未确认时，后续新帧的首发速率恢复到 6 Mbit/s。在 STA 单模式下，当前帧等待超时后以 6 Mbit/s 再试，MAC 完成但未确认时按对端通告回退至 2 或 1 Mbit/s CCK。重试沿用原帧序列号和 CCMP 包编号。测速按固定的目标间隔调度，繁忙时跳过错过的发送时隙。
+
+双模式的 AP 单播 OFDM 和 STA OFDM 使用各自的硬件发送队列，等待期间继续处理 RX DMA。STA 的 OFDM 重试使用 6 Mbit/s，每次最多等待约 3 ms。第一次 OFDM 重试超时后可再尝试一次 OFDM，完成未确认或最后一次 OFDM 重试失败后可回退至 2 或 1 Mbit/s CCK。CCK 回退与 AP 协调使用共享队列。测速日志记录队列满载、错过的发送时隙及额外重试的确认数。400 ms 收包窗口截止后另观察 1 秒，迟到的回包单独报告。
+
+CCMP 会话数据通过寄存器调用芯片的 AES 外设，自检失败时使用软件计算。双模式测速中的 `WIFI_AP_QUEUE` 记录入队、休眠期间入队、队列满载、队列峰值、延后重试、重试丢弃、额外重试确认、已生成的 ICMP 回复和最长队列停留时间。`WIFI_TX_STATS` 按首发和重传分别记录已确认、完成未确认、等待超时和 MAC 错误。`p95_ms` 统计成功收到的回显回复。
+
+同一行还记录 AP 收到的受保护帧数、接收拒绝数、CCMP 重放和 MIC 拒绝数、MAC 确认的发送帧数以及队列中的待发帧数。这些计数覆盖测试期间的其他流量，ICMP 回显丢包率按测试端的唯一回包统计。
+
+### 6 毫秒档复测
+
+当前版本在信道 4 的首组三轮并发测试中，STA 丢包为 1.53%，按计划发送数计算的未回包比例为 3.20%。AP 丢包为 1.40%，三轮 P95 分别为 22.01、23.77 和 19.68 ms。同一镜像的再次复测中，STA 丢包为 1.76%，AP 丢包为 3.35%，AP 三轮 P95 分别为 34.25、24.70 和 19.01 ms。同一上游的最新 ESP-IDF 5.5.4 对照中，STA 和 AP 的丢包分别为 3.10% 和 0.30%。
+
+同一块板在信道 4 上，以 6 毫秒为目标发包间隔。每档统计 8 秒内发送的 300 字节 ICMP 请求，另给回复 400 毫秒到达时间。表格各列依次为有效速率、丢包率和成功回复的 P95 往返时延。
+
+| 模式 | 优化前 | 优化后 | ESP-IDF 5.5.4 对照 |
+| --- | --- | --- | --- |
+| AP 单模式 | 91.2 kbit/s / 73.0% / 191.4 ms | 251.7 kbit/s / 23.0% / 77.5 ms | 122.7 kbit/s / 63.2% / 1093.2 ms |
+| STA 单模式 | 133.2 kbit/s / 9.6% / 50 ms | 250.2 kbit/s / 30.6% / 32 ms | 363.0 kbit/s / 7.2% / 205.1 ms |
+| 并发 AP | 59.1 kbit/s / 82.4% / 86.8 ms | 273.6 kbit/s / 22.4% / 148.7 ms | 346.8 kbit/s / 1.2% / 51.7 ms |
+| 并发 STA | 13.2 kbit/s / 83.9% / 51 ms | 227.7 kbit/s / 20.3% / 45 ms | 372.0 kbit/s / 4.5% / 91.1 ms |
+
+并发 AP 的往返时延中位数从 40.3 降到 16.6 毫秒，P95 从 86.8 升到 148.7 毫秒。STA 单模式在同一目标间隔下实际发包数从 491 增到 1201，收到的回复从 444 增到 834。官方对照使用 HT20 和自动速率选择。
+
+### 6 毫秒并发发送队列复测
+
+使用同一信道、负载、发送窗口和收包宽限重测冻结的旧镜像和当前镜像。表格每格依次为 ICMP 有效速率、丢包率和成功回复的 P95。ESP-IDF 5.5.4 数据沿用上一轮同方法对照。
+
+| 模式 | 优化前 | 该轮配置 | ESP-IDF 5.5.4 |
+| --- | --- | --- | --- |
+| AP 单模式 | 235.2 kbit/s / 32.6% / 261.6 ms | 242.4 kbit/s / 30.3% / 181.8 ms | 122.7 kbit/s / 63.2% / 1093.2 ms |
+| STA 单模式 | 261.3 kbit/s / 27.5% / 26.0 ms | 178.8 kbit/s / 48.5% / 35.0 ms | 363.0 kbit/s / 7.2% / 205.1 ms |
+| 双模式仅 AP 发流量 | 293.7 kbit/s / 17.3% / 42.0 ms | 283.5 kbit/s / 20.3% / 33.4 ms | 333.6 kbit/s / 4.5% / 103.8 ms |
+| 并发 AP | 262.5 kbit/s / 25.1% / 118.9 ms | 298.5 kbit/s / 15.5% / 40.8 ms | 346.8 kbit/s / 1.2% / 51.7 ms |
+| 并发 STA | 231.6 kbit/s / 16.2% / 43.0 ms | 237.0 kbit/s / 16.5% / 20.0 ms | 372.0 kbit/s / 4.5% / 91.1 ms |
+
+旧版双模式的另一次复测中，AP 为 267.0 kbit/s、23.9% 丢包和 235.1 ms P95，STA 为 220.8 kbit/s、22.4% 丢包和 46.0 ms P95。该轮并发 AP 尾延迟和丢包均下降，STA 并发丢包落在两次旧版复测的波动范围内。两侧丢包率仍高于官方对照。
+
+该轮对双模式的大单播加密帧使用随机退避，首发和重传分别在 0–15 和 0–31 个时隙内抽取，首发等待窗口为 2.5 ms。监听板在各并发窗口内各采样约 6 秒，AP 数据帧的 Retry 比例由 163/723 降至 82/748，STA 由 127/583 降至 76/602。该轮 AP 发生 27 次队列满载，108 个入队帧耗尽重试，已离队帧最长停留 88 ms。空口采样和队列计数各自描述所观测的帧，ICMP 丢包率统计完整往返。
+
+本组对照中，将 AP 首发窗口从 1.8 ms 延长到 2.5 ms 后，AP 丢包由 18.0% 降至 15.5%，STA 由 20.3% 降至 16.5%，AP P95 由 44.8 ms 降至 40.8 ms。
+
+### 6 毫秒丢包多轮复测
+
+信道 4、300 字节 ICMP、6 ms 目标发包间隔、8 秒发送窗口和 400 ms 收包宽限。有效速率和 P95 取各轮中位数，丢包率按各轮合计发包和唯一回复计算。P95 统计成功的回显回复。
+
+使用带 ICMP 计数的同一个上游复测时，前一版 STA 单模式三轮合计丢包 54.6%。其中一轮，上游在约 8 秒内记录 998 个请求和 998 次回复提交，STA 在整轮收到 617 个唯一回显。第一次基线复测的三轮合计丢包为 12.4%，表明射频测试存在显著批次波动。
+
+STA 单模式将 MAC 等待超时后的第一轮重试留在 OFDM，MAC 完成未确认时回退至 CCK，并在关联时通告最高 24 Mbit/s 的传统 OFDM 速率。限速对照中，未限制速率的两轮合计丢包为 55.7%，限制后三轮分别为 35.8%、36.4% 和 42.5%。这三轮的 CCMP 统计共拒绝 700 个重复或较旧包编号的帧，MIC 失败为零。
+
+表格各格依次为有效速率、丢包率和 P95。AP 单模式前后各三轮，STA 单模式的旧固件和当前固件各三轮。双模式在同一组先测旧版两轮，再测当前配置三轮。ESP-IDF 5.5.4 在相同实验上游各测三轮。
+
+| 模式 | 旧固件 | 该轮配置 | ESP-IDF 5.5.4 |
+| --- | --- | --- | --- |
+| AP 单模式 | 280.2 kbit/s / 19.3% / 82.9 ms | 192.3 kbit/s / 43.4% / 131.3 ms | 294.0 kbit/s / 21.5% / 43.8 ms |
+| STA 单模式 | 183.0 kbit/s / 54.6% / 32.0 ms | 245.7 kbit/s / 38.2% / 16.0 ms | 375.3 kbit/s / 4.8% / 141.0 ms |
+| 双模式仅 AP 发流量 | 249.3 kbit/s / 28.6% / 29.1 ms | 311.7 kbit/s / 11.0% / 34.3 ms | 288.3 kbit/s / 32.5% / 427.7 ms |
+| 并发 AP | 279.3 kbit/s / 20.7% / 37.2 ms | 328.8 kbit/s / 12.1% / 31.2 ms | 312.9 kbit/s / 17.5% / 51.6 ms |
+| 并发 STA | 225.4 kbit/s / 21.6% / 23.0 ms | 256.8 kbit/s / 15.9% / 20.0 ms | 372.6 kbit/s / 6.8% / 59.0 ms |
+
+并发 AP 的三轮 P95 分别为 74.4、29.5 和 31.2 毫秒，第一轮超过 50 毫秒。队列满载从旧版每轮 14、25 次变为 35、1、2 次，重试丢弃从每轮 99、105 个变为 131、76、65 个。第一轮仍累积了明显排队，已离队帧最长停留 209 毫秒。ESP-IDF 并发 AP 的逐轮丢包分别为 50.8%、0.4% 和 0.7%，合计值受第一轮影响较大。AP 单模式的前后结果来自不同批次，其丢包和延迟本轮都升高。
+
+### 6 毫秒性能对照
+
+对照沿用信道 4、300 字节 ICMP、6 ms 目标发包间隔、8 秒发送窗口和 400 ms 收包宽限。速率和 P95 取各轮中位数，丢包率按各轮合计。此处的速率是 ICMP 有效载荷速率。
+
+另将 ESP-IDF STA 限制在 802.11b/g 做寄存器和收发对照，成功完成的一轮发送 1325 个请求并收到 1324 个回显。该对照用于定位传统速率下的 MAC 队列行为，表格使用原先 HT20 配置的三轮对照。
+
+| 模式 | 本轮优化前 | 最终配置 | ESP-IDF 5.5.4 |
+| --- | --- | --- | --- |
+| AP 单模式 | 192.3 kbit/s / 43.4% / 131.3 ms | 327.3 kbit/s / 8.4% / 27.3 ms | 294.0 kbit/s / 21.5% / 43.8 ms |
+| STA 单模式 | 313.8 kbit/s / 18.2% / 15.5 ms | 383.1 kbit/s / 3.5% / 37.0 ms | 375.3 kbit/s / 4.8% / 141.0 ms |
+| 双模式仅 AP 发流量 | 325.5 kbit/s / 8.7% / 25.6 ms | 327.6 kbit/s / 7.6% / 21.0 ms | 288.3 kbit/s / 32.5% / 427.7 ms |
+| 并发 AP | 318.4 kbit/s / 9.9% / 39.8 ms | 327.9 kbit/s / 9.6% / 21.8 ms | 312.9 kbit/s / 17.5% / 51.6 ms |
+| 并发 STA | 251.8 kbit/s / 8.9% / 24.5 ms | 342.9 kbit/s / 11.0% / 34.0 ms | 372.6 kbit/s / 6.8% / 59.0 ms |
+
+最终配置各测三轮。优化前的 AP 单模式数据来自上一批三轮复测，其余优化前数据来自本轮的两轮复测。并发 STA 的中位有效速率达到官方对照的 92%，丢包高 4.2 个百分点。最终配置的并发 AP P95 范围为 21.1–38.9 毫秒，三轮均未发生 AP 队列满载。官方并发 AP 有两轮丢包低于 1%，其合计值受单轮高丢包影响。本节结果适用于这里的信道、设备和 ICMP 负载。
